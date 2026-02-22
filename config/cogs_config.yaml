@@ -49,6 +49,71 @@ resource_group_filter:
 #   - "nais-prod-validation"
 
 # ============================================================
+# Infrastructure Profile (from OpenLens / kubectl)
+# ============================================================
+# Real cluster topology used to compute infrastructure-aware
+# projections.  Update these values when the cluster changes.
+#
+# How to refresh:
+#   kubectl get nodes -o wide                     → node_count, node_sku
+#   kubectl top nodes                             → current_avg_cpu_pct, current_avg_memory_pct
+#   kubectl get deployments -n nais               → microservices
+#   kubectl get hpa -n nais                       → min/max replicas
+#   kubectl get pods -n nais -o custom-columns=…  → pod memory requests
+
+infrastructure_profile:
+  runtime: "java-quarkus"
+
+  # --- AKS Node Pool ---
+  node_sku: "Standard_E4as_v5"       # 4 vCPU, 32 GiB RAM
+  node_count: 20
+  cpu_per_node_mcores: 3860          # allocatable millicores
+  memory_per_node_mi: 31687          # allocatable MiB
+
+  # --- Current utilisation (low-traffic snapshot, Sunday evening) ---
+  current_avg_cpu_pct: 6
+  current_avg_memory_pct: 50
+  scaling_constraint: "memory"       # memory is the bottleneck, not CPU
+
+  # --- Application layer (nais namespace) ---
+  microservices:
+    - { name: "nais-studio-patient",        replicas: 1,  min_replicas: 1,  max_replicas: 1,  mem_request_mi: 12288 }
+    - { name: "nais-studio-invoice",        replicas: 2,  min_replicas: 2,  max_replicas: 2,  mem_request_mi: 10240 }
+    - { name: "nais-clinicalrecord",        replicas: 2,  min_replicas: 2,  max_replicas: 7,  mem_request_mi: 4096 }
+    - { name: "nais-cdm-management",        replicas: 2,  min_replicas: 2,  max_replicas: 2,  mem_request_mi: 4096 }
+    - { name: "nais-external-services",     replicas: 2,  min_replicas: 2,  max_replicas: 5,  mem_request_mi: 3072 }
+    - { name: "nais-customer-journey",      replicas: 2,  min_replicas: 2,  max_replicas: 5,  mem_request_mi: 2048 }
+    - { name: "nais-document-generator",    replicas: 2,  min_replicas: 2,  max_replicas: 3,  mem_request_mi: 2048 }
+    - { name: "nais-invoice",               replicas: 2,  min_replicas: 2,  max_replicas: 2,  mem_request_mi: 2048 }
+    - { name: "nais-patient",               replicas: 3,  min_replicas: 2,  max_replicas: 3,  mem_request_mi: 2048 }
+    - { name: "nais-classification",        replicas: 2,  min_replicas: 2,  max_replicas: 3,  mem_request_mi: 1536 }
+    - { name: "nais-iam",                   replicas: 2,  min_replicas: 2,  max_replicas: 3,  mem_request_mi: 1536 }
+    - { name: "nais-appointment",           replicas: 2,  min_replicas: 2,  max_replicas: 3,  mem_request_mi: 1024 }
+    - { name: "nais-audit-service",         replicas: 2,  min_replicas: 2,  max_replicas: 3,  mem_request_mi: 1024 }
+    - { name: "nais-catalogs",              replicas: 2,  min_replicas: 2,  max_replicas: 3,  mem_request_mi: 1024 }
+    - { name: "nais-order-processor",       replicas: 2,  min_replicas: 2,  max_replicas: 3,  mem_request_mi: 1024 }
+    - { name: "nais-pushservice",           replicas: 2,  min_replicas: 2,  max_replicas: 3,  mem_request_mi: 1024 }
+    - { name: "nais-reports",               replicas: 2,  min_replicas: 2,  max_replicas: 3,  mem_request_mi: 1024 }
+    - { name: "nais-secure-info-storage",   replicas: 2,  min_replicas: 2,  max_replicas: 3,  mem_request_mi: 1024 }
+    - { name: "nais-storage",               replicas: 2,  min_replicas: 2,  max_replicas: 3,  mem_request_mi: 1024 }
+    - { name: "nais-inventory",             replicas: 1,  min_replicas: 1,  max_replicas: 3,  mem_request_mi: 1024 }
+    - { name: "nais-local-devices-server",  replicas: 1,  min_replicas: 1,  max_replicas: 1,  mem_request_mi: 512 }
+    - { name: "efficience",                 replicas: 1,  min_replicas: 1,  max_replicas: 1,  mem_request_mi: 256 }
+    - { name: "nais-studio-frontend",       replicas: 2,  min_replicas: 2,  max_replicas: 2,  mem_request_mi: 64 }
+
+  # --- Data tier (always-on, not HPA-scaled) ---
+  # Estimated total memory reserved by MongoDB, Elasticsearch, Redis,
+  # RabbitMQ, and other stateful workloads.
+  data_tier_reserved_mi: 122880      # ~120 GiB (from kubectl top)
+
+  # --- System / monitoring overhead ---
+  system_reserved_mi: 51200          # ~50 GiB (kube-system, monitoring, etc.)
+
+  # --- Scaling parameters ---
+  node_scale_trigger_memory_pct: 75  # add nodes when avg memory reaches this
+  node_step_size: 2                  # nodes added per scaling event
+
+# ============================================================
 # Service Definitions
 # ============================================================
 # Each entry maps an Azure MeterCategory (from the billing CSV)
