@@ -1,0 +1,255 @@
+# ============================================================
+# COGS Configuration
+# ============================================================
+# Edit this file to customize the model.
+# The notebook reads this file — no code changes needed.
+# ============================================================
+
+# --- Baseline metrics ---
+baseline_dau: 400                      # Current daily active users
+billing_period_days: 30                # Days covered by the billing CSV
+
+# --- Growth scenarios to project ---
+# The notebook will show COGS at each of these multiples of baseline_dau
+growth_multipliers: [1, 2, 5, 10, 25]
+
+# --- Azure billing CSV path (relative to project root) ---
+billing_csv: "data/cost-analysis.csv"
+
+# --- Column mapping (optional) ---
+# Maps your CSV column names to the internal names the notebook expects.
+# Only specify columns that differ from the defaults.
+# Defaults: Date, MeterCategory, MeterSubCategory, ResourceGroup,
+#           CostInBillingCurrency, ConsumedService, Quantity
+column_mapping:
+  UsageDate: "Date"
+  ServiceName: "MeterCategory"
+  Meter: "MeterSubCategory"
+  ResourceGroupName: "ResourceGroup"
+  Cost: "CostInBillingCurrency"
+  ResourceType: "ConsumedService"
+
+# --- Daily DAU CSV (optional, relative to project root) ---
+# If provided, the notebook will correlate daily costs with daily DAU
+# to empirically validate cost behaviors and improve projections.
+# Export from ELK using the queries in the README.
+# Expected columns: Date, DAU
+dau_csv: "data/daily_dau.csv"
+# Set to "" or comment out to skip empirical analysis and use
+# theoretical projections only.
+
+# --- Resource group filter (optional) ---
+# If your production and dev workloads share a subscription, list the
+# production resource group names or prefixes here. Leave empty to
+# include all resource groups from the CSV.
+resource_group_filter:
+  - "nais-prod-rg"
+  - "mc_nais-prod-rg"
+# Add more prefixes if needed, e.g.:
+#   - "nais-prod-validation"
+
+# ============================================================
+# Service Definitions
+# ============================================================
+# Each entry maps an Azure MeterCategory (from the billing CSV)
+# to a cost behavior model.
+#
+# Fields:
+#   name             — Display name (used in charts and tables)
+#   description      — Plain-language explanation for management
+#   meter_category   — Must match the MeterCategory column in the Azure CSV
+#   consumed_service — (optional) Additional filter on ConsumedService column
+#   cost_behavior    — One of: fixed, variable, step
+#   is_cogs          — true = included in COGS, false = excluded
+#   step_thresholds  — (only for "step" behavior) DAU breakpoints and
+#                      cost multipliers at each step
+#
+# Cost behaviors:
+#   fixed     — Cost stays the same regardless of user count
+#   variable  — Cost scales linearly with user count
+#   step      — Cost jumps at defined DAU thresholds
+#               (e.g., adding server capacity)
+# ============================================================
+
+services:
+
+  - name: "Application Servers (VMs)"
+    description: >
+      The virtual machines that run our application workloads inside AKS.
+      These process every user request, execute business logic, and handle
+      background tasks. As we grow, we add more VMs in capacity increments.
+    meter_category: "Virtual Machines"
+    cost_behavior: step
+    is_cogs: true
+    step_thresholds:
+      - { max_dau: 500,   cost_multiplier: 1.0 }
+      - { max_dau: 1500,  cost_multiplier: 1.5 }
+      - { max_dau: 5000,  cost_multiplier: 3.0 }
+      - { max_dau: 15000, cost_multiplier: 6.0 }
+
+  - name: "Managed Database (PostgreSQL)"
+    description: >
+      Our primary managed database, hosted by Azure. Stores customer
+      accounts, application data, and transactional records. Requires
+      tier upgrades as data volume and query load increase.
+    meter_category: "Azure Database for PostgreSQL"
+    cost_behavior: step
+    is_cogs: true
+    step_thresholds:
+      - { max_dau: 1000,  cost_multiplier: 1.0 }
+      - { max_dau: 5000,  cost_multiplier: 2.0 }
+      - { max_dau: 15000, cost_multiplier: 4.0 }
+
+  - name: "Disk & Blob Storage"
+    description: >
+      Managed disks for AKS nodes and persistent volumes, plus blob
+      storage for files, documents, and attachments uploaded by users.
+      Disk costs are mostly fixed; blob operations scale with usage.
+    meter_category: "Storage"
+    cost_behavior: variable
+    is_cogs: true
+
+  - name: "Azure Firewall"
+    description: >
+      Network firewall protecting the production environment. Filters
+      inbound and outbound traffic, enforces network security rules.
+      Fixed cost for the deployment plus variable data processing.
+    meter_category: "Azure Firewall"
+    cost_behavior: step
+    is_cogs: true
+    step_thresholds:
+      - { max_dau: 2000,  cost_multiplier: 1.0 }
+      - { max_dau: 10000, cost_multiplier: 1.5 }
+
+  - name: "Virtual Network"
+    description: >
+      Private network infrastructure connecting all Azure resources.
+      Includes private endpoints, static IPs, and intra-region data
+      transfer between services.
+    meter_category: "Virtual Network"
+    cost_behavior: fixed
+    is_cogs: true
+
+  - name: "Azure Bastion"
+    description: >
+      Secure remote access gateway for administrators to connect to
+      VMs without exposing them to the public internet. Fixed cost
+      per gateway instance.
+    meter_category: "Azure Bastion"
+    cost_behavior: fixed
+    is_cogs: false
+
+  - name: "VPN Gateway"
+    description: >
+      Site-to-site VPN connecting on-premises network to Azure.
+      Fixed monthly cost regardless of user count.
+    meter_category: "VPN Gateway"
+    cost_behavior: fixed
+    is_cogs: false
+
+  - name: "Container Orchestration (AKS)"
+    description: >
+      The management layer that keeps our application running
+      reliably — automatically restarts failed services, balances
+      load across servers, and manages software deployments.
+    meter_category: "Azure Kubernetes Service"
+    cost_behavior: fixed
+    is_cogs: true
+
+  - name: "Bandwidth & Data Transfer"
+    description: >
+      Data transfer costs incurred every time users interact with
+      the platform — loading pages, downloading files, API calls.
+      Grows in proportion to user activity and traffic volume.
+    meter_category: "Bandwidth"
+    cost_behavior: variable
+    is_cogs: true
+
+  - name: "Log Analytics"
+    description: >
+      Centralized log collection and analysis. Ingests logs from
+      all services for monitoring, alerting, and troubleshooting.
+      Cost scales with log volume which correlates with traffic.
+    meter_category: "Log Analytics"
+    cost_behavior: variable
+    is_cogs: true
+
+  - name: "Load Balancer"
+    description: >
+      Distributes incoming traffic across application servers.
+      Fixed cost for the load balancer rules.
+    meter_category: "Load Balancer"
+    cost_behavior: fixed
+    is_cogs: true
+
+  - name: "Microsoft Defender for Cloud"
+    description: >
+      Cloud security posture management and threat protection.
+      Per-node pricing based on the number of protected resources.
+    meter_category: "Microsoft Defender for Cloud"
+    cost_behavior: step
+    is_cogs: false
+    step_thresholds:
+      - { max_dau: 5000,  cost_multiplier: 1.0 }
+      - { max_dau: 15000, cost_multiplier: 2.0 }
+
+  - name: "Azure DNS"
+    description: >
+      DNS hosting for domain resolution. Includes public and
+      private DNS zones. Fixed cost per zone.
+    meter_category: "Azure DNS"
+    cost_behavior: fixed
+    is_cogs: true
+
+  - name: "Key Vault"
+    description: >
+      Secure storage for encryption keys, passwords, and
+      certificates. Ensures customer data is protected and the
+      platform meets security compliance requirements.
+    meter_category: "Key Vault"
+    cost_behavior: fixed
+    is_cogs: true
+
+  - name: "Azure Monitor"
+    description: >
+      Metric alerts and monitoring rules for infrastructure health.
+      Fixed cost per alert rule.
+    meter_category: "Azure Monitor"
+    cost_behavior: fixed
+    is_cogs: true
+
+# ============================================================
+# Add more services below as needed. Copy a block above and
+# adjust the fields. Examples:
+# ============================================================
+#
+#  - name: "Redis Cache"
+#    description: >
+#      In-memory cache that speeds up frequently accessed data,
+#      reducing database load and improving response times for users.
+#    meter_category: "Azure Cache for Redis"
+#    cost_behavior: step
+#    is_cogs: true
+#    step_thresholds:
+#      - { max_dau: 2000,  cost_multiplier: 1.0 }
+#      - { max_dau: 10000, cost_multiplier: 2.5 }
+#
+#  - name: "API Gateway"
+#    description: >
+#      Entry point for all API traffic — handles authentication,
+#      rate limiting, and routing requests to the right services.
+#    meter_category: "API Management"
+#    cost_behavior: step
+#    is_cogs: true
+#    step_thresholds:
+#      - { max_dau: 5000,  cost_multiplier: 1.0 }
+#      - { max_dau: 20000, cost_multiplier: 2.0 }
+#
+#  - name: "Dev/Test Environment"
+#    description: >
+#      Development and testing infrastructure. Not included in
+#      COGS as it does not directly serve customers.
+#    meter_category: "Virtual Machines"
+#    resource_group: "rg-dev"
+#    cost_behavior: fixed
+#    is_cogs: false
