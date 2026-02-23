@@ -6,7 +6,7 @@
 # ============================================================
 
 # --- Baseline metrics ---
-baseline_dau: 400                      # Current daily active users
+baseline_dau: 297                      # Current daily active users (mean from ELK Jan 2026)
 billing_period_days: 30                # Days covered by the billing CSV
 
 # --- Growth scenarios to project ---
@@ -38,15 +38,22 @@ dau_csv: "data/daily_dau.csv"
 # Set to "" or comment out to skip empirical analysis and use
 # theoretical projections only.
 
+# --- Daily Active Tenants CSV (optional, relative to project root) ---
+# If provided, the notebook will also correlate daily costs with active
+# tenant (clinic) count and compute DAU-to-tenant ratios.
+# Export from ELK: unique count of mdc.NAIS_CLINIC_ID per day.
+# Expected columns: Date, ActiveTenants
+tenant_csv: "data/daily_tenant.csv"
+
 # --- Resource group filter (optional) ---
 # If your production and dev workloads share a subscription, list the
 # production resource group names or prefixes here. Leave empty to
 # include all resource groups from the CSV.
-resource_group_filter:
-  - "nais-prod-rg"
-  - "mc_nais-prod-rg"
-# Add more prefixes if needed, e.g.:
-#   - "nais-prod-validation"
+resource_group_filter: []
+# All resource groups included — full Azure bill is COGS.
+# To filter, add prefixes e.g.:
+#   - "nais-prod-rg"
+#   - "mc_nais-prod-rg"
 
 # ============================================================
 # Infrastructure Profile (from OpenLens / kubectl)
@@ -114,6 +121,56 @@ infrastructure_profile:
   node_step_size: 2                  # nodes added per scaling event
 
 # ============================================================
+# Database Profile (from Azure Portal)
+# ============================================================
+# Real PostgreSQL Flexible Server configuration used to compute
+# infrastructure-aware DB cost projections.
+#
+# How to refresh:
+#   Azure Portal → PostgreSQL server → Compute + storage
+#   Or: az postgres flexible-server show --name <name> --resource-group <rg>
+
+database_profile:
+  engine: "PostgreSQL Flexible Server"
+
+  # --- Current SKU ---
+  sku: "Standard_E32s_v3"           # Memory Optimized
+  vcores: 32
+  memory_gib: 256
+  max_iops: 32000
+  storage_gib: 2048                  # 2 TiB provisioned
+
+  # --- High Availability ---
+  ha_enabled: true
+  ha_mode: "zone_redundant"          # primary zone 1, standby zone 2
+  # Zone-redundant HA = 2× compute cost (already reflected in billing)
+
+  # --- Backup ---
+  backup_retention_days: 7
+  backup_redundancy: "LRS"
+
+  # --- Connection limits ---
+  # E32s_v3 max_connections ≈ 5000 (Azure default)
+  # Each Quarkus pod typically uses a connection pool of 10-20.
+  # At 42 pods × ~15 connections = ~630 connections used today.
+  max_connections: 5000
+  est_connections_per_pod: 15
+
+  # --- Azure tier pricing (EUR/month, zone-redundant HA included) ---
+  # These are the available upgrade tiers for the projection model.
+  # Source: Azure pricing calculator, Germany West Central, EUR.
+  available_tiers:
+    - { sku: "Standard_E32s_v3",  vcores: 32, memory_gib: 256, monthly_cost_eur: 5220 }
+    - { sku: "Standard_E48s_v3",  vcores: 48, memory_gib: 384, monthly_cost_eur: 7830 }
+    - { sku: "Standard_E64s_v3",  vcores: 64, memory_gib: 432, monthly_cost_eur: 10440 }
+
+  # --- Scaling triggers ---
+  # When to upgrade to the next tier.  The model uses connection count
+  # as the primary driver (each new pod adds est_connections_per_pod).
+  # Secondary driver: if avg query latency degrades (not modelled here).
+  connection_headroom_pct: 70        # upgrade when connections reach 70% of max
+
+# ============================================================
 # Service Definitions
 # ============================================================
 # Each entry maps an Azure MeterCategory (from the billing CSV)
@@ -152,18 +209,55 @@ services:
       - { max_dau: 5000,  cost_multiplier: 3.0 }
       - { max_dau: 15000, cost_multiplier: 6.0 }
 
-  - name: "Managed Database (PostgreSQL)"
+  - name: "Database Compute (PostgreSQL)"
     description: >
-      Our primary managed database, hosted by Azure. Stores customer
-      accounts, application data, and transactional records. Requires
-      tier upgrades as data volume and query load increase.
+      The compute tier of our managed PostgreSQL database.
+      Currently Standard_E32s_v3 (32 vCores, 256 GiB RAM) with
+      zone-redundant HA (primary + standby). This is the largest
+      single cost item. Upgrades happen in discrete SKU steps when
+      connection count or query load outgrows the current tier.
     meter_category: "Azure Database for PostgreSQL"
+    meter_sub_category: "vCore"
     cost_behavior: step
     is_cogs: true
     step_thresholds:
-      - { max_dau: 1000,  cost_multiplier: 1.0 }
-      - { max_dau: 5000,  cost_multiplier: 2.0 }
-      - { max_dau: 15000, cost_multiplier: 4.0 }
+      # Thresholds derived from database_profile.available_tiers.
+      # The notebook overrides these with infrastructure-aware logic
+      # when database_profile is present.
+      - { max_dau: 2000,  cost_multiplier: 1.0 }
+      - { max_dau: 5000,  cost_multiplier: 1.5 }
+      - { max_dau: 10000, cost_multiplier: 2.0 }
+
+  - name: "Database Storage (PostgreSQL)"
+    description: >
+      Provisioned storage for the managed PostgreSQL database.
+      Currently 2 TiB. Grows as patient records, clinical data,
+      and transactional history accumulate over time. Growth is
+      driven by data volume rather than concurrent users.
+    meter_category: "Azure Database for PostgreSQL"
+    meter_sub_category: "Storage Data Stored"
+    cost_behavior: time_based
+    monthly_growth_rate: 0.05  # 5% monthly growth assumption
+    is_cogs: true
+
+  - name: "Database Backup (PostgreSQL)"
+    description: >
+      Backup storage for point-in-time restore (7-day retention,
+      LRS). Cost is proportional to database size and grows slowly.
+    meter_category: "Azure Database for PostgreSQL"
+    meter_sub_category: "Backup Storage LRS Data Stored"
+    cost_behavior: time_based
+    monthly_growth_rate: 0.05  # 5% monthly growth assumption
+    is_cogs: true
+
+  - name: "Database Replicas (PostgreSQL)"
+    description: >
+      Small burstable PostgreSQL instances (B1MS, B2S) used for
+      read replicas or auxiliary workloads. Fixed cost.
+    meter_category: "Azure Database for PostgreSQL"
+    meter_sub_category: "B1MS,B2S"
+    cost_behavior: fixed
+    is_cogs: true
 
   - name: "Disk & Blob Storage"
     description: >
@@ -171,7 +265,8 @@ services:
       storage for files, documents, and attachments uploaded by users.
       Disk costs are mostly fixed; blob operations scale with usage.
     meter_category: "Storage"
-    cost_behavior: variable
+    cost_behavior: time_based
+    monthly_growth_rate: 0.05  # 5% monthly growth assumption
     is_cogs: true
 
   - name: "Azure Firewall"
@@ -180,11 +275,8 @@ services:
       inbound and outbound traffic, enforces network security rules.
       Fixed cost for the deployment plus variable data processing.
     meter_category: "Azure Firewall"
-    cost_behavior: step
+    cost_behavior: variable
     is_cogs: true
-    step_thresholds:
-      - { max_dau: 2000,  cost_multiplier: 1.0 }
-      - { max_dau: 10000, cost_multiplier: 1.5 }
 
   - name: "Virtual Network"
     description: >
@@ -192,7 +284,7 @@ services:
       Includes private endpoints, static IPs, and intra-region data
       transfer between services.
     meter_category: "Virtual Network"
-    cost_behavior: fixed
+    cost_behavior: variable
     is_cogs: true
 
   - name: "Azure Bastion"
@@ -202,7 +294,7 @@ services:
       per gateway instance.
     meter_category: "Azure Bastion"
     cost_behavior: fixed
-    is_cogs: false
+    is_cogs: true
 
   - name: "VPN Gateway"
     description: >
@@ -210,7 +302,7 @@ services:
       Fixed monthly cost regardless of user count.
     meter_category: "VPN Gateway"
     cost_behavior: fixed
-    is_cogs: false
+    is_cogs: true
 
   - name: "Container Orchestration (AKS)"
     description: >
@@ -253,7 +345,7 @@ services:
       Per-node pricing based on the number of protected resources.
     meter_category: "Microsoft Defender for Cloud"
     cost_behavior: step
-    is_cogs: false
+    is_cogs: true
     step_thresholds:
       - { max_dau: 5000,  cost_multiplier: 1.0 }
       - { max_dau: 15000, cost_multiplier: 2.0 }
@@ -280,6 +372,14 @@ services:
       Metric alerts and monitoring rules for infrastructure health.
       Fixed cost per alert rule.
     meter_category: "Azure Monitor"
+    cost_behavior: variable
+    is_cogs: true
+
+  - name: "Key Vault"
+    description: >
+      Secrets management for application credentials, certificates,
+      and encryption keys. Fixed cost per vault.
+    meter_category: "Key Vault"
     cost_behavior: fixed
     is_cogs: true
 
