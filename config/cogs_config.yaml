@@ -11,7 +11,7 @@ billing_period_days: 30                # Days covered by the billing CSV
 
 # --- Growth scenarios to project ---
 # The notebook will show COGS at each of these multiples of baseline_dau
-growth_multipliers: [1, 2, 5, 10, 25]
+growth_multipliers: [1, 2, 5, 10]
 
 # --- Azure billing CSV path (relative to project root) ---
 billing_csv: "data/cost-analysis.csv"
@@ -207,7 +207,6 @@ services:
       - { max_dau: 500,   cost_multiplier: 1.0 }
       - { max_dau: 1500,  cost_multiplier: 1.5 }
       - { max_dau: 5000,  cost_multiplier: 3.0 }
-      - { max_dau: 15000, cost_multiplier: 6.0 }
 
   - name: "Database Compute (PostgreSQL)"
     description: >
@@ -224,9 +223,9 @@ services:
       # Thresholds derived from database_profile.available_tiers.
       # The notebook overrides these with infrastructure-aware logic
       # when database_profile is present.
-      - { max_dau: 2000,  cost_multiplier: 1.0 }
-      - { max_dau: 5000,  cost_multiplier: 1.5 }
-      - { max_dau: 10000, cost_multiplier: 2.0 }
+      - { max_dau: 1000,  cost_multiplier: 1.0 }
+      - { max_dau: 2000,  cost_multiplier: 1.5 }
+      - { max_dau: 4000, cost_multiplier: 3.0 }
 
   - name: "Database Storage (PostgreSQL)"
     description: >
@@ -358,14 +357,6 @@ services:
     cost_behavior: fixed
     is_cogs: true
 
-  - name: "Key Vault"
-    description: >
-      Secure storage for encryption keys, passwords, and
-      certificates. Ensures customer data is protected and the
-      platform meets security compliance requirements.
-    meter_category: "Key Vault"
-    cost_behavior: fixed
-    is_cogs: true
 
   - name: "Azure Monitor"
     description: >
